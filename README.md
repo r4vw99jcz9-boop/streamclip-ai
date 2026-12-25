@@ -33,3 +33,7 @@ A Streamlit MVP that finds candidate highlights using audio loudness peaks and o
 ## Scope
 
 The highlight detector is heuristic (audio loudness + chat reaction counts), not a trained multimodal AI. There is no stream URL extraction, caption generation, social publishing, accounts, or billing.
+
+
+## Video-Link support (limited)
+The app accepts links through yt-dlp for sources it can process. Use only videos you own or have permission to edit. Provider access may fail; direct upload remains available. Maximum source size is 200 MB and duration is 30 minutes.

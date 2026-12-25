@@ -48,16 +48,23 @@ with st.sidebar:
     st.caption(f"Free Edition · Upload max. {MAX_VIDEO_MB} MB · Videolänge max. 30 Minuten.")
 
 st.markdown("### 📥 1 · Stream-Aufnahme hinzufügen")
-video = st.file_uploader("Video auswählen", type=["mp4", "mov", "mkv", "webm", "avi"])
+source_mode = st.radio("Quelle wählen", ["Video-Link (YouTube oder unterstützte Quelle)", "Video-Datei hochladen"], horizontal=False)
+video_url = ""
+video = None
+if source_mode.startswith("Video-Link"):
+    video_url = st.text_input("Video-Link einfügen", placeholder="https://www.youtube.com/watch?v=…")
+    st.caption("Verarbeite nur Videos, die dir gehören oder für die du eine Erlaubnis hast. Links funktionieren abhängig von Quelle und Hosting.")
+else:
+    video = st.file_uploader("Video auswählen", type=["mp4", "mov", "mkv", "webm", "avi"])
 chat = st.file_uploader("Optional: Chat-Log als CSV (timestamp, message)", type=["csv"])
-st.markdown('<p class="small-muted">Lade nur Inhalte hoch, für die du Rechte oder eine Bearbeitungserlaubnis hast. Dateien werden während der Verarbeitung temporär gespeichert und danach gelöscht.</p>', unsafe_allow_html=True)
+st.markdown('<p class="small-muted">Dateien werden während der Verarbeitung temporär gespeichert und danach gelöscht.</p>', unsafe_allow_html=True)
 
 now = time.monotonic()
 last_run = st.session_state.get("last_run_monotonic", 0.0)
 cooldown_active = now - last_run < COOLDOWN_SECONDS
 st.markdown("### 🧠 2 · Highlight-Erkennung")
 st.write("Die Free Edition kombiniert Audio-Lautstärke-Spitzen und optionale Chat-Reaktionen. Das ist eine heuristische Erkennung, kein trainiertes KI-Modell.")
-run = st.button("🚀 Highlights finden & Clips schneiden", type="primary", use_container_width=True, disabled=video is None or cooldown_active)
+run = st.button("🚀 Highlights finden & Clips schneiden", type="primary", use_container_width=True, disabled=(not video_url.strip() if source_mode.startswith("Video-Link") else video is None) or cooldown_active)
 if cooldown_active:
     st.caption("Bitte warte kurz, bevor du einen weiteren Verarbeitungslauf startest.")
 
@@ -188,10 +195,13 @@ def cut(path, output_path, start, length, vertical):
 
 if run:
     st.session_state["last_run_monotonic"] = time.monotonic()
-    if video is None:
-        st.error("Bitte wähle zuerst ein Video aus.")
+    if source_mode.startswith("Video-Link") and not video_url.strip():
+        st.error("Bitte füge einen Video-Link ein.")
         st.stop()
-    if video.size > MAX_VIDEO_MB * 1024 * 1024:
+    if not source_mode.startswith("Video-Link") and video is None:
+        st.error("Bitte wähle zuerst eine Video-Datei aus.")
+        st.stop()
+    if video is not None and video.size > MAX_VIDEO_MB * 1024 * 1024:
         st.error(f"Das Video ist zu groß. Erlaubt sind höchstens {MAX_VIDEO_MB} MB.")
         st.stop()
     if chat is not None and chat.size > MAX_CHAT_MB * 1024 * 1024:
@@ -201,8 +211,37 @@ if run:
     work = tempfile.mkdtemp(prefix="streamclip_free_")
     source = os.path.join(work, "source_video")
     try:
-        with open(source, "wb") as target:
-            target.write(video.getbuffer())
+        if source_mode.startswith("Video-Link"):
+            # yt-dlp handles extraction from supported providers. Never use a shell.
+            if not video_url.lower().startswith(("https://", "http://")):
+                st.error("Der Link muss mit http:// oder https:// beginnen.")
+                st.stop()
+            download_dir = os.path.join(work, "download")
+            os.makedirs(download_dir, exist_ok=True)
+            with st.status("🔗 Video-Link wird geladen…", expanded=True) as download_status:
+                command = [
+                    "yt-dlp", "--no-playlist", "--max-filesize", f"{MAX_VIDEO_MB}M",
+                    "--match-filter", f"duration <= {MAX_VIDEO_SECONDS}",
+                    "--merge-output-format", "mp4", "-f", "bv*+ba/b",
+                    "-o", os.path.join(download_dir, "source.%(ext)s"), video_url
+                ]
+                try:
+                    run_checked(command, timeout=PROCESS_TIMEOUT_SECONDS)
+                except subprocess.TimeoutExpired:
+                    st.error("Das Laden des Videos hat zu lange gedauert.")
+                    st.stop()
+                except subprocess.CalledProcessError:
+                    st.error("Der Link konnte nicht verarbeitet werden. Quelle eventuell nicht unterstützt, privat oder zu lang/groß.")
+                    st.stop()
+                downloaded = list(Path(download_dir).glob("source.*"))
+                if not downloaded:
+                    st.error("Es wurde keine Videodatei gefunden.")
+                    st.stop()
+                shutil.copyfile(str(downloaded[0]), source)
+                download_status.update(label="✅ Video-Link geladen", state="complete")
+        else:
+            with open(source, "wb") as target:
+                target.write(video.getbuffer())
         total = probe_video(source)
         if total > MAX_VIDEO_SECONDS:
             st.error("Das Video ist länger als erlaubt (maximal 30 Minuten).")
