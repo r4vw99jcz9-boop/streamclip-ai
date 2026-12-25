@@ -1,18 +1,20 @@
-import streamlit as st
-import pandas as pd
+import array
+import io
+import json
+import math
+import os
+import shutil
 import subprocess
 import tempfile
-import os
-import zipfile
-import io
-import math
-import shutil
 import time
-import re
-import array
+import zipfile
 from pathlib import Path
 
-# ----------------------------- Security limits -----------------------------
+import pandas as pd
+import streamlit as st
+
+# Limits reduce accidental resource exhaustion. They are not a substitute for
+# server-wide quotas, authentication, or reverse-proxy upload limits.
 MAX_VIDEO_MB = 200
 MAX_CHAT_MB = 10
 MAX_VIDEO_SECONDS = 30 * 60
@@ -20,23 +22,24 @@ MAX_CHAT_ROWS = 100_000
 MAX_CLIPS_PER_RUN = 10
 PROCESS_TIMEOUT_SECONDS = 600
 MIN_AUDIO_DB = -60.0
+COOLDOWN_SECONDS = 15
+AUDIO_SAMPLE_RATE = 8000
+AUDIO_BUCKET_SECONDS = 5
 
 st.set_page_config(page_title="StreamClip AI • Free", page_icon="⚡", layout="wide")
 st.markdown("""
 <style>
-.block-container {padding-top: 1.6rem; max-width: 1150px;}
-.hero {padding: 1.3rem 1.5rem; border-radius: 20px; background: linear-gradient(120deg,#17152b,#24204a 55%,#111827); border:1px solid #39345d;}
-.hero h1 {margin:0; color:#f8fafc; font-size:2.4rem;}
-.hero p {margin:.45rem 0 0; color:#c4b5fd;}
-.metric-card {padding:1rem; border:1px solid #34364a; border-radius:16px; background:#151823;}
-.small-muted {color:#94a3b8; font-size:.88rem;}
+.block-container {padding-top:1.4rem; max-width:1150px;}
+.hero {padding:1.35rem 1.5rem; border-radius:20px; background:linear-gradient(120deg,#17152b,#24204a 55%,#111827); border:1px solid #39345d;}
+.hero h1 {margin:0;color:#f8fafc;font-size:2.4rem;}
+.hero p {margin:.45rem 0 0;color:#c4b5fd;}
+.small-muted {color:#94a3b8;font-size:.88rem;}
 </style>
 """, unsafe_allow_html=True)
-
 st.markdown('<div class="hero"><h1>⚡ StreamClip AI</h1><p>Free Edition · Highlight Finder · Auto Cutter · Vertical Shorts</p></div>', unsafe_allow_html=True)
-st.write("")
+
 with st.sidebar:
-    st.header("🎛️ Clip Einstellungen")
+    st.header("🎛️ Clip-Einstellungen")
     clip_len = st.slider("Clip-Länge", 15, 60, 30, 5)
     clip_count = st.slider("Anzahl Highlights", 1, MAX_CLIPS_PER_RUN, 5)
     mode = st.selectbox("Ausgabeformat", ["Vertical 9:16 (Shorts/Reels/TikTok)", "Original / Querformat"])
@@ -47,62 +50,59 @@ with st.sidebar:
 st.markdown("### 📥 1 · Stream-Aufnahme hinzufügen")
 video = st.file_uploader("Video auswählen", type=["mp4", "mov", "mkv", "webm", "avi"])
 chat = st.file_uploader("Optional: Chat-Log als CSV (timestamp, message)", type=["csv"])
-st.markdown('<p class="small-muted">Nutze nur Inhalte, für die du Rechte oder die Erlaubnis zur Bearbeitung hast.</p>', unsafe_allow_html=True)
+st.markdown('<p class="small-muted">Lade nur Inhalte hoch, für die du Rechte oder eine Bearbeitungserlaubnis hast. Dateien werden während der Verarbeitung temporär gespeichert und danach gelöscht.</p>', unsafe_allow_html=True)
 
-# Lightweight per-session cooldown; does not replace platform-wide rate limiting/authentication.
 now = time.monotonic()
 last_run = st.session_state.get("last_run_monotonic", 0.0)
-cooldown_active = now - last_run < 15
+cooldown_active = now - last_run < COOLDOWN_SECONDS
 st.markdown("### 🧠 2 · Highlight-Erkennung")
-st.write("Die kostenlose Version kombiniert Chat-Reaktionen und Audio-Lautstärke-Spitzen. Ohne Chat-Datei nutzt sie Audio-Spitzen.")
-run = st.button(
-    "🚀 Highlights finden & Clips schneiden",
-    type="primary",
-    use_container_width=True,
-    disabled=video is None or cooldown_active
-)
+st.write("Die Free Edition kombiniert Audio-Lautstärke-Spitzen und optionale Chat-Reaktionen. Das ist eine heuristische Erkennung, kein trainiertes KI-Modell.")
+run = st.button("🚀 Highlights finden & Clips schneiden", type="primary", use_container_width=True, disabled=video is None or cooldown_active)
 if cooldown_active:
     st.caption("Bitte warte kurz, bevor du einen weiteren Verarbeitungslauf startest.")
 
 def run_checked(command, *, timeout, text=True):
-    """Run a fixed-argument subprocess without a shell; hide detailed stderr from visitors."""
-    return subprocess.run(
-        command, capture_output=True, text=text, check=True, timeout=timeout
-    )
+    """Run fixed argument lists without a shell; sanitize errors for end users."""
+    return subprocess.run(command, capture_output=True, text=text, check=True, timeout=timeout)
 
-def duration_of(path):
-    r = run_checked([
-        "ffprobe", "-v", "error", "-show_entries", "format=duration",
-        "-of", "default=noprint_wrappers=1:nokey=1", path
-    ], timeout=30)
-    raw = r.stdout.strip()
+def probe_video(path):
     try:
-        duration = float(raw)
-    except (ValueError, TypeError):
-        raise ValueError("Die Videodauer konnte nicht gelesen werden.")
+        result = run_checked([
+            "ffprobe", "-v", "error", "-show_entries",
+            "format=duration:stream=codec_type,width,height", "-of", "json", path
+        ], timeout=30)
+        data = json.loads(result.stdout)
+        duration = float(data.get("format", {}).get("duration", "nan"))
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError, TypeError, json.JSONDecodeError):
+        raise ValueError("Die Videodatei ist beschädigt oder ihre Dauer konnte nicht gelesen werden.")
     if not math.isfinite(duration) or duration <= 0:
         raise ValueError("Die Videodatei hat eine ungültige Dauer.")
+    streams = data.get("streams", [])
+    if not any(s.get("codec_type") == "video" for s in streams):
+        raise ValueError("Die Datei enthält keine erkannte Videospur.")
     return duration
 
-def audio_bucket_scores(path, total, bucket_seconds=5):
-    """Decode audio once to low-rate mono PCM and calculate RMS per bucket."""
+def audio_bucket_scores(path, total, bucket_seconds=AUDIO_BUCKET_SECONDS):
+    """Decode audio to low-rate mono PCM and calculate RMS per time bucket."""
     command = [
         "ffmpeg", "-v", "error", "-nostdin", "-i", path, "-vn",
-        "-ac", "1", "-ar", "8000", "-f", "s16le", "pipe:1"
+        "-ac", "1", "-ar", str(AUDIO_SAMPLE_RATE), "-f", "s16le", "pipe:1"
     ]
+    expected_bytes = int(total * AUDIO_SAMPLE_RATE * 2) + AUDIO_SAMPLE_RATE * 2
     try:
-        proc = subprocess.run(
-            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=PROCESS_TIMEOUT_SECONDS, check=True
-        )
+        proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=PROCESS_TIMEOUT_SECONDS, check=True)
     except subprocess.TimeoutExpired:
         raise ValueError("Die Audioanalyse hat das Zeitlimit überschritten.")
     except subprocess.CalledProcessError:
         raise ValueError("Die Audiospur konnte nicht analysiert werden.")
-
+    if len(proc.stdout) > expected_bytes:
+        raise ValueError("Die Audiospur lieferte unerwartet viele Daten.")
     samples = array.array("h")
     samples.frombytes(proc.stdout)
-    samples_per_bucket = 8000 * bucket_seconds
+    if os.sys.byteorder != "little":
+        samples.byteswap()
+    samples_per_bucket = AUDIO_SAMPLE_RATE * bucket_seconds
     buckets = max(1, math.ceil(total / bucket_seconds))
     db_values = []
     for bucket in range(buckets):
@@ -112,7 +112,6 @@ def audio_bucket_scores(path, total, bucket_seconds=5):
         if not segment:
             db_values.append(MIN_AUDIO_DB)
             continue
-        # RMS with numeric stability; normalized to signed 16-bit full scale.
         sum_sq = sum(int(value) * int(value) for value in segment)
         rms = math.sqrt(sum_sq / len(segment)) / 32768.0
         db = 20.0 * math.log10(max(rms, 1e-6))
@@ -120,8 +119,7 @@ def audio_bucket_scores(path, total, bucket_seconds=5):
     return db_values
 
 def candidate_scores(total, path, chat_df=None):
-    bucket_seconds = 5
-    audio_values = audio_bucket_scores(path, total, bucket_seconds)
+    audio_values = audio_bucket_scores(path, total)
     chat_scores = {}
     if chat_df is not None and {"timestamp", "message"}.issubset(chat_df.columns):
         df = chat_df[["timestamp", "message"]].copy()
@@ -130,9 +128,8 @@ def candidate_scores(total, path, chat_df=None):
         df = df[(df["timestamp"] >= 0) & (df["timestamp"] < total)]
         reactions = ["lol", "lmao", "haha", "😂", "💀", "wtf", "omg", "bruh", "🤣", "😭", "hahaha", "gg"]
         if not df.empty:
-            # Limit text inspected per message to reduce processing overhead.
-            df["message"] = df["message"].astype(str).str.slice(0, 1000)
-            df["bucket"] = (df["timestamp"] // bucket_seconds).astype(int)
+            df["message"] = df["message"].fillna("").astype(str).str.slice(0, 500)
+            df["bucket"] = (df["timestamp"] // AUDIO_BUCKET_SECONDS).astype(int)
             df["reaction"] = df["message"].str.lower().apply(
                 lambda m: sum(1 for word in reactions if word in m)
             )
@@ -142,30 +139,30 @@ def candidate_scores(total, path, chat_df=None):
 
     rows = []
     for bucket, loud in enumerate(audio_values):
-        start = bucket * bucket_seconds
+        start = bucket * AUDIO_BUCKET_SECONDS
         audio_score = max(0.0, min(1.0, (loud + 45) / 33))
         chat_value = chat_scores.get(bucket, 0.0)
-        rows.append({
-            "bucket": bucket, "start": start, "audio_db": loud,
-            "chat_score": chat_value, "audio_score": audio_score
-        })
-    df = pd.DataFrame(rows)
-    if df.empty:
-        return df
-    chat_max = float(df["chat_score"].max()) or 1.0
-    df["chat_norm"] = df["chat_score"] / chat_max
-    df["score"] = 0.62 * df["audio_score"] + 0.38 * df["chat_norm"]
-    df["score"] += (
-        df["audio_score"] - df["audio_score"].rolling(3, min_periods=1).mean()
-    ).clip(lower=0) * 0.18
-    return df.sort_values("score", ascending=False)
+        rows.append({"bucket": bucket, "start": start, "audio_db": loud,
+                     "chat_score": chat_value, "audio_score": audio_score})
+    scores = pd.DataFrame(rows)
+    if scores.empty:
+        return scores
+    chat_max = float(scores["chat_score"].max()) or 1.0
+    scores["chat_norm"] = scores["chat_score"] / chat_max
+    scores["score"] = 0.62 * scores["audio_score"] + 0.38 * scores["chat_norm"]
+    baseline = scores["audio_score"].rolling(3, min_periods=1).mean()
+    scores["score"] += (scores["audio_score"] - baseline).clip(lower=0) * 0.18
+    return scores.sort_values("score", ascending=False)
 
 def select_starts(scores, total, length, count, lead, gap):
+    if scores.empty:
+        return []
     chosen = []
+    effective_length = min(length, total)
     for _, row in scores.iterrows():
-        center = float(row["start"]) + 2.5
-        start = max(0, center - lead)
-        start = min(start, max(0, total - length))
+        center = float(row["start"]) + AUDIO_BUCKET_SECONDS / 2
+        start = max(0.0, center - lead)
+        start = min(start, max(0.0, total - effective_length))
         if all(abs(start - existing) >= gap for existing in chosen):
             chosen.append(start)
         if len(chosen) >= count:
@@ -173,15 +170,14 @@ def select_starts(scores, total, length, count, lead, gap):
     return sorted(chosen)
 
 def cut(path, output_path, start, length, vertical):
-    if vertical:
-        video_filter = "scale=1080:1920:force_original_aspect_ratio=increase,crop=1080:1920"
-    else:
-        video_filter = "scale=1280:-2"
+    # 720p output is a more conservative default for browser-based free hosting.
+    video_filter = ("scale=720:1280:force_original_aspect_ratio=increase,crop=720:1280"
+                    if vertical else "scale=1280:-2")
     command = [
         "ffmpeg", "-y", "-v", "error", "-nostdin", "-ss", str(start), "-i", path,
         "-t", str(length), "-vf", video_filter,
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "23",
-        "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart", output_path
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "26",
+        "-c:a", "aac", "-b:a", "96k", "-movflags", "+faststart", output_path
     ]
     try:
         run_checked(command, timeout=PROCESS_TIMEOUT_SECONDS)
@@ -202,14 +198,12 @@ if run:
         st.error(f"Die CSV-Datei ist zu groß. Erlaubt sind höchstens {MAX_CHAT_MB} MB.")
         st.stop()
 
-    # Fixed internal source filename: never use the client-supplied filename as a path.
     work = tempfile.mkdtemp(prefix="streamclip_free_")
     source = os.path.join(work, "source_video")
     try:
         with open(source, "wb") as target:
             target.write(video.getbuffer())
-
-        total = duration_of(source)
+        total = probe_video(source)
         if total > MAX_VIDEO_SECONDS:
             st.error("Das Video ist länger als erlaubt (maximal 30 Minuten).")
             st.stop()
@@ -217,7 +211,7 @@ if run:
         chat_df = None
         if chat is not None:
             try:
-                chat_df = pd.read_csv(chat, nrows=MAX_CHAT_ROWS + 1)
+                chat_df = pd.read_csv(chat, nrows=MAX_CHAT_ROWS + 1, usecols=lambda c: c in {"timestamp", "message"})
             except Exception:
                 st.error("Die CSV-Datei konnte nicht gelesen werden. Bitte prüfe das Format.")
                 st.stop()
@@ -243,36 +237,33 @@ if run:
                 outputs.append((output_path, start, score))
             status.update(label="✅ Clips fertig!", state="complete")
 
-        st.markdown("### 🎞️ Deine Clips")
-        col1, col2, col3 = st.columns(3)
-        col1.metric("Clips erstellt", len(outputs))
-        col2.metric("Stream-Länge", f"{int(total // 60)} min")
-        col3.metric("Format", "9:16" if vertical else "Querformat")
-        for index, (output_path, start, score) in enumerate(outputs, 1):
-            with st.container(border=True):
-                st.markdown(f"**Clip {index} · {int(start // 60):02d}:{int(start % 60):02d} · Highlight-Score {score:.2f}**")
-                st.video(output_path)
-                with open(output_path, "rb") as file_obj:
-                    st.download_button(
-                        f"⬇️ Clip {index} herunterladen", file_obj.read(),
-                        Path(output_path).name, "video/mp4", key=f"download_{index}"
-                    )
-        zip_buffer = io.BytesIO()
-        with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-            for output_path, _, _ in outputs:
-                archive.write(output_path, Path(output_path).name)
-        st.download_button(
-            "📦 ALLE CLIPS ALS ZIP", zip_buffer.getvalue(),
-            "streamclip_ai_clips.zip", "application/zip",
-            use_container_width=True
-        )
-        with st.expander("📊 Analyse-Score ansehen"):
-            st.dataframe(scores[["start", "audio_db", "chat_score", "score"]].head(20), use_container_width=True)
-        st.info("Diese kostenlose MVP erkennt Peaks heuristisch (Lautstärke + Chat), nicht durch ein voll trainiertes KI-Modell. Social-Media-Posting und KI-Untertitel sind noch nicht integriert.")
+        if not outputs:
+            st.warning("Es konnten keine Clips ausgewählt werden. Prüfe, ob das Video eine verwertbare Audiospur enthält.")
+        else:
+            st.markdown("### 🎞️ Deine Clips")
+            c1, c2, c3 = st.columns(3)
+            c1.metric("Clips erstellt", len(outputs))
+            c2.metric("Stream-Länge", f"{int(total // 60)} min")
+            c3.metric("Format", "9:16" if vertical else "Querformat")
+            for index, (output_path, start, score) in enumerate(outputs, 1):
+                with st.container(border=True):
+                    st.markdown(f"**Clip {index} · {int(start // 60):02d}:{int(start % 60):02d} · Highlight-Score {score:.2f}**")
+                    st.video(output_path)
+                    with open(output_path, "rb") as file_obj:
+                        st.download_button(f"⬇️ Clip {index} herunterladen", file_obj.read(),
+                                          Path(output_path).name, "video/mp4", key=f"download_{index}")
+            zip_buffer = io.BytesIO()
+            with zipfile.ZipFile(zip_buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+                for output_path, _, _ in outputs:
+                    archive.write(output_path, Path(output_path).name)
+            st.download_button("📦 ALLE CLIPS ALS ZIP", zip_buffer.getvalue(),
+                              "streamclip_ai_clips.zip", "application/zip", use_container_width=True)
+            with st.expander("📊 Analyse-Score ansehen"):
+                st.dataframe(scores[["start", "audio_db", "chat_score", "score"]].head(20), use_container_width=True)
+            st.info("Die Free Edition erkennt Peaks heuristisch (Lautstärke + Chat), nicht durch ein trainiertes KI-Modell. Social-Media-Posting und KI-Untertitel sind noch nicht integriert.")
     except FileNotFoundError:
         st.error("FFmpeg/ffprobe ist nicht installiert. Bitte prüfe die Hosting-Konfiguration.")
     except ValueError as error:
-        # Only display deliberately sanitized validation/processing messages.
         st.error(str(error))
     except Exception:
         st.error("Ein unerwarteter Fehler ist aufgetreten. Bitte versuche es erneut.")
