@@ -5,6 +5,7 @@ import math
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 import zipfile
@@ -220,10 +221,18 @@ if run:
             os.makedirs(download_dir, exist_ok=True)
             with st.status("🔗 Video-Link wird geladen…", expanded=True) as download_status:
                 command = [
-                    "yt-dlp", "--no-playlist", "--max-filesize", f"{MAX_VIDEO_MB}M",
+                    sys.executable, "-m", "yt_dlp",
+                    "--no-playlist",
+                    "--max-filesize", f"{MAX_VIDEO_MB}M",
                     "--match-filter", f"duration <= {MAX_VIDEO_SECONDS}",
-                    "--merge-output-format", "mp4", "-f", "bv*+ba/b",
-                    "-o", os.path.join(download_dir, "source.%(ext)s"), video_url
+                    "--extractor-retries", "3",
+                    "--fragment-retries", "3",
+                    "--retries", "3",
+                    "--socket-timeout", "25",
+                    "--merge-output-format", "mp4",
+                    "-f", "bv*+ba/b",
+                    "-o", os.path.join(download_dir, "source.%(ext)s"),
+                    video_url
                 ]
                 try:
                     run_checked(command, timeout=PROCESS_TIMEOUT_SECONDS)
@@ -231,7 +240,7 @@ if run:
                     st.error("Das Laden des Videos hat zu lange gedauert.")
                     st.stop()
                 except subprocess.CalledProcessError:
-                    st.error("Der Link konnte nicht verarbeitet werden. Quelle eventuell nicht unterstützt, privat oder zu lang/groß.")
+                    st.error("YouTube konnte das Video nicht bereitstellen. Es kann privat, alters-/regionbeschränkt, zu groß oder von YouTube für automatisierte Abrufe blockiert sein. Versuche einen öffentlichen Link zu einem Video, für das du die Nutzungsrechte hast; alternativ lade die Videodatei direkt hoch.")
                     st.stop()
                 downloaded = list(Path(download_dir).glob("source.*"))
                 if not downloaded:
